@@ -1,98 +1,96 @@
-import os
+import io
+import socket
 import sys
-import time
-
-HELLO_WORLD = b"Hello world!\n"
 
 
-def simple_app(environ, start_response):
-    status = "200 OK"
-    response_headers = [("Content-Type", "text/plain")]
-    start_response(status, response_headers)
-    return [HELLO_WORLD]
+class WSGIServer(object):
+    def __init__(self, server_address, application) -> None:
+        # 使用临时变量listen_socket减少属性查找的开销
+        # 访问对象的属性实际上是进行一次字典查找__dict__
+        self.listen_socket = listen_socket = socket.socket(
+            socket.AF_INET, socket.SOCK_STREAM
+        )
+        listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listen_socket.bind(server_address)
+        listen_socket.listen(1)
+        host, port = self.listen_socket.getsockname()[:2]
+        self.server_name = socket.getfqdn(host)
+        self.server_port = port
+        self.headers_set = []
+        self.application = application
 
+    def get_envrion(self):
+        environ = {}
+        # Required WSGI variables
+        environ["wsgi.version"] = (1, 0)
+        environ["wsgi.url_scheme"] = "http"
+        environ["wsgi.input"] = io.StringIO(self.request_data)
+        environ["wsgi.errors"] = sys.stderr
+        environ["wsgi.multithread"] = False
+        environ["wsgi.multiprocess"] = False
+        environ["wsgi.run_once"] = False
+        # Required CGI variables
+        environ["REQUEST_METHOD"] = self.request_method  # GET
+        environ["PATH_INFO"] = self.path  # /hello
+        environ["SERVER_NAME"] = self.server_name  # localhost
+        environ["SERVER_PORT"] = str(self.server_port)  # 8888
+        return environ
 
-class AppClass:
-    def __init__(self, environ, start_response) -> None:
-        self.environ = environ
-        self.start = start_response
+    def serve_forever(self):
+        listen_socket = self.listen_socket
+        while True:
+            self.client_socket, client_address = listen_socket.accept()
+            print(f"request from {client_address[0]}:{client_address[1]}")
+            self.handle_one_request()
 
-    def __iter__(self):
-        # TODO parse request from environ and do the request
-        status = "200 OK"
-        response_headers = [("Content-Type", "text/plain")]
-        # 先返回响应头和响应状态，后返回响应体
-        self.start(status, response_headers)
-        yield b"Hello"
-        time.sleep(1)
-        yield b" "
-        time.sleep(1)
-        yield b"World"
+    def handle_one_request(self):
+        request_data = self.client_socket.recv(1024)
+        self.request_data = request_data = request_data.decode("utf-8")
+        print("".join(f"{line}\n" for line in request_data.splitlines()))
 
-def wsgi_to_bytes(s):
-    return s.encode('iso-8859-1')
+        self.parse_request(request_data)
+        result = self.application(self.get_envrion(), self.start_response)
+        self.finish_response(result)
 
-def run_with_cgi(application):
-    from typing import Any
+    def parse_request(self, text: str):
+        request_line = text.splitlines()[0]
+        request_line = request_line.rstrip("\r\n")
+        (
+            self.request_method,  # GET
+            self.path,  # /hello
+            self.request_version,  # HTTP/1.1
+        ) = request_line.split()
 
-    environ: dict[str, Any] = dict(os.environ.items())
-    environ["wsgi.input"] = sys.stdin
-    environ["wsgi.errors"] = sys.stderr
-    environ["wsgi.version"] = (1, 0)
-    environ["wsgi.multithread"] = False
-    environ["wsgi.multiprocess"] = True
-    environ["wsgi.run_once"] = True
+    def start_response(self, status, response_headers, exec_info=None):
+        server_headers = [("Server", "WSGIServer 0.1")]
+        self.headers_set = [status, response_headers + server_headers]
 
-    if environ.get("HTTPS", "off") in ("on", 1):
-        environ["wsgi.url_shceme"] = "https"
-    else:
-        environ["wsgi.url_shceme"] = "http"
-
-    headers_set = []
-    headers_sent = []
-
-    def write(data):
-        """
-        Not recommended app to use write. write是推模式，yield是拉模式
-        """
-        out = sys.stdout.buffer
-        if not headers_set:
-            raise AssertionError("write() before start_response()")
-
-        elif not headers_sent:
-            # Before the first output, send the stored headers
-            status, response_headers = headers_sent[:] = headers_set
-            out.write(wsgi_to_bytes("Status: %s\r\n" % status))
+    def finish_response(self, result):
+        try:
+            status, response_headers = self.headers_set
+            response = f"HTTP/1.1 {status}\r\n"
             for header in response_headers:
-                out.write(wsgi_to_bytes("%s: %s\r\n" % header))
-            out.write(wsgi_to_bytes('\r\n'))
-
-        out.write(data)
-        out.flush()
-
-    def start_response(status, response_headers, exec_info=None):
-        if exec_info:
-            try:
-                if headers_sent:
-                    raise exec_info[1].with_traceback(exec_info[2])
-            finally:
-                exec_info = None
-        elif headers_set:
-            raise AssertionError("headers already set!")
-
-        headers_set[:] = [status, response_headers]
-        return write
-
-    result = application(environ, start_response)
-    try:
-        for data in result:
-            if data:
-                write(data)
-            if not headers_sent:
-                write("")
-    finally:
-        if hasattr(result, "close"):
-            result.close()
+                response += "{0}: {1}\r\n".format(*header)  # 序列解包
+            response += "\r\n"
+            for data in result:
+                response += data.decode("utf-8")
+            print("".join(f"> {line}\n" for line in response.splitlines()))
+            self.client_socket.sendall(response.encode())
+        except Exception as e:
+            print(f"Error: {e}")
+            raise e
+        finally:
+            self.client_socket.close()
 
 
-run_with_cgi(AppClass)
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit("Provide a WSGI application object as module:callable")
+    app_path = sys.argv[1]
+    module, application = app_path.split(":")
+    module = __import__(module)
+    application = getattr(module, application)
+    host, port = "localhost", 8888
+    httpd = WSGIServer((host, port), application)
+    print(f"WSGI Server: Serving HTTP on http://{host}:{port}...")
+    httpd.serve_forever()
